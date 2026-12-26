@@ -1809,8 +1809,9 @@ static int iavf_get_rxfh(struct net_device *netdev,
  * @rxfh: pointer to param struct (indir, key, hfunc)
  * @extack: extended ACK from the Netlink message
  *
- * Return: 0 on success, -EOPNOTSUPP if the hash function is not supported,
- * -EINVAL if the table specifies an invalid queue id.
+ * Return: 0 on success, -EBUSY while the VF has no resources from PF,
+ * -EOPNOTSUPP if the hash function is not supported, -EINVAL if the table
+ * specifies an invalid queue id.
  */
 static int iavf_set_rxfh(struct net_device *netdev,
 			 struct ethtool_rxfh_param *rxfh,
@@ -1819,12 +1820,18 @@ static int iavf_set_rxfh(struct net_device *netdev,
 	struct iavf_adapter *adapter = netdev_priv(netdev);
 	u16 i;
 
+	/* zeroed vf_res would make iavf_config_rss() write VF registers */
+	if (adapter->state < __IAVF_DOWN ||
+	    adapter->flags & IAVF_FLAG_PF_COMMS_FAILED)
+		return -EBUSY;
+
 	/* Only support toeplitz hash function */
 	if (rxfh->hfunc != ETH_RSS_HASH_NO_CHANGE &&
 	    rxfh->hfunc != ETH_RSS_HASH_TOP)
 		return -EOPNOTSUPP;
 
-	if ((rxfh->input_xfrm & RXH_XFRM_SYM_XOR) &&
+	if (rxfh->input_xfrm != RXH_XFRM_NO_CHANGE &&
+	    (rxfh->input_xfrm & RXH_XFRM_SYM_XOR) &&
 	    adapter->hfunc != VIRTCHNL_RSS_ALG_TOEPLITZ_SYMMETRIC) {
 		if (!ADV_RSS_SUPPORT(adapter))
 			return -EOPNOTSUPP;
@@ -1846,6 +1853,7 @@ static int iavf_set_rxfh(struct net_device *netdev,
 		/* Each 32 bits pointed by 'indir' is stored with a lut entry */
 		for (i = 0; i < adapter->rss_lut_size; i++)
 			adapter->rss_lut[i] = (u8)(rxfh->indir[i]);
+		adapter->flags &= ~IAVF_FLAG_RSS_LUT_LOST;
 	}
 
 	return iavf_config_rss(adapter);

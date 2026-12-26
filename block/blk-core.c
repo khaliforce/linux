@@ -126,9 +126,10 @@ static const char *const blk_op_name[] = {
 inline const char *blk_op_str(enum req_op op)
 {
 	const char *op_str = "UNKNOWN";
+	unsigned int uint_op = (__force unsigned int)op;
 
-	if (op < ARRAY_SIZE(blk_op_name) && blk_op_name[op])
-		op_str = blk_op_name[op];
+	if (uint_op < ARRAY_SIZE(blk_op_name) && blk_op_name[uint_op])
+		op_str = blk_op_name[uint_op];
 
 	return op_str;
 }
@@ -140,7 +141,7 @@ enum req_op str_to_blk_op(const char *op)
 
 	for (i = 0; i < ARRAY_SIZE(blk_op_name); i++)
 		if (blk_op_name[i] && !strcmp(blk_op_name[i], op))
-			return (enum req_op)i;
+			return (__force enum req_op)i;
 	return REQ_OP_LAST;
 }
 
@@ -226,21 +227,19 @@ const char *blk_status_to_tag(blk_status_t status)
 	return blk_errors[idx].tag;
 }
 
-blk_status_t tag_to_blk_status(const char *tag)
+bool tag_to_blk_status(const char *tag, blk_status_t *status)
 {
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(blk_errors); i++) {
 		if (blk_errors[i].tag &&
-		    !strcmp(blk_errors[i].tag, tag))
-			return (__force blk_status_t)i;
+		    !strcmp(blk_errors[i].tag, tag)) {
+			*status = (__force blk_status_t)i;
+			return true;
+		}
 	}
 
-	/*
-	 * Return BLK_STS_OK for mismatches as this function is intended to
-	 * parse error status values.
-	 */
-	return BLK_STS_OK;
+	return false;
 }
 
 /**

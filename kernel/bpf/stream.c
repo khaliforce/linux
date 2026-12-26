@@ -74,7 +74,9 @@ static int bpf_stream_consume_capacity(struct bpf_stream *stream, int len)
 
 static void bpf_stream_release_capacity(struct bpf_stream *stream, int len)
 {
-	atomic_sub(len, &stream->capacity);
+	if (atomic_sub_return(len, &stream->capacity) + READ_ONCE(stream->refused) <
+	    BPF_STREAM_MAX_CAPACITY)
+		WRITE_ONCE(stream->refused, 0);
 }
 
 static void bpf_stream_notify(struct irq_work *work)
@@ -266,6 +268,8 @@ int bpf_prog_stream_read(struct bpf_prog *prog, enum bpf_stream_id stream_id, vo
 {
 	struct bpf_stream *stream;
 
+	if (!bpf_token_capable(prog->aux->token, CAP_PERFMON))
+		return -EPERM;
 	stream = bpf_stream_get(stream_id, prog->aux);
 	if (!stream)
 		return -ENOENT;
@@ -366,6 +370,8 @@ int bpf_prog_stream_new_fd(struct bpf_prog *prog, enum bpf_stream_id stream_id, 
 	int fd_flags = O_RDONLY | O_CLOEXEC;
 	int fd;
 
+	if (!bpf_token_capable(prog->aux->token, CAP_PERFMON))
+		return -EPERM;
 	stream = bpf_stream_get(stream_id, prog->aux);
 	if (!stream)
 		return -ENOENT;
@@ -397,7 +403,7 @@ __bpf_kfunc int bpf_stream_vprintk(int stream_id, const char *fmt__str, const vo
 	u32 data_len = len__sz;
 	int ret, num_args;
 
-	stream = bpf_stream_get(stream_id, aux);
+	stream = bpf_stream_get(stream_id, bpf_prog_find_main(aux->prog)->aux);
 	if (!stream)
 		return -ENOENT;
 
@@ -433,11 +439,12 @@ __bpf_kfunc int bpf_stream_print_stack(int stream_id, struct bpf_prog_aux *aux)
 	if (!bpf_stream_get(stream_id, aux))
 		return -ENOENT;
 
-	prog = aux->main_prog_aux->prog;
+	prog = bpf_prog_find_main(aux->prog);
 
 	bpf_stream_stage(ss, prog, stream_id, ({
 		bpf_stream_dump_stack(ss);
 	}));
+	bpf_may_goto_clear_cnt(prog);
 
 	return 0;
 }
@@ -469,8 +476,21 @@ int bpf_prog_stream_init(struct bpf_prog *prog, gfp_t gfp_extra_flags)
 	return 0;
 }
 
+/* The loader gets no fd of the owner. The first entry has its streams */
+void bpf_prog_stream_share(struct bpf_prog *entry, struct bpf_prog *owner)
+{
+	int i;
+
+	bpf_prog_stream_free(entry);
+	for (i = 0; i < ARRAY_SIZE(owner->aux->stream); i++) {
+		refcount_inc(&owner->aux->stream[i]->refcnt);
+		entry->aux->stream[i] = owner->aux->stream[i];
+	}
+}
+
 void bpf_prog_stream_free(struct bpf_prog *prog)
 {
+	bool shared = prog->aux->is_entry && !prog->aux->subprog_start;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(prog->aux->stream); i++) {
@@ -478,16 +498,27 @@ void bpf_prog_stream_free(struct bpf_prog *prog)
 
 		if (!stream)
 			continue;
-		/*
-		 * Pairs with smp_load_acquire() in bpf_stream_file_read(): every
-		 * publication precedes the dead flag, so a reader that observes
-		 * it also observes all buffered data.
-		 */
-		smp_store_release(&stream->dead, true);
-		wake_up_interruptible_poll(&stream->waitq, EPOLLHUP);
+		if (!shared) {
+			/*
+			 * Pairs with smp_load_acquire() in bpf_stream_file_read(): every
+			 * publication precedes the dead flag, so a reader that observes
+			 * it also observes all buffered data.
+			 */
+			smp_store_release(&stream->dead, true);
+			wake_up_interruptible_poll(&stream->waitq, EPOLLHUP);
+		}
 		bpf_stream_put(stream);
 		prog->aux->stream[i] = NULL;
 	}
+}
+
+/* A dump of the stack is expensive, and a loop can ask for one on each trip */
+bool bpf_stream_has_room(struct bpf_prog *prog, enum bpf_stream_id stream_id)
+{
+	struct bpf_stream *stream = bpf_stream_get(stream_id, prog->aux);
+
+	return stream && atomic_read(&stream->capacity) + READ_ONCE(stream->refused) <
+			 BPF_STREAM_MAX_CAPACITY;
 }
 
 void bpf_stream_stage_init(struct bpf_stream_stage *ss)
@@ -531,13 +562,21 @@ int bpf_stream_stage_commit(struct bpf_stream_stage *ss, struct bpf_prog *prog,
 	struct bpf_stream *stream;
 	int ret;
 
+	/* without the cpu register the state is always in the task */
+	if (!bpf_jit_supports_may_goto_insn())
+		bpf_may_goto_clear_cnt(prog);
+
 	stream = bpf_stream_get(stream_id, prog->aux);
 	if (!stream)
 		return -EINVAL;
+	if (!ss->len)
+		return 0;
 
 	ret = bpf_stream_consume_capacity(stream, ss->len);
-	if (ret)
+	if (ret) {
+		WRITE_ONCE(stream->refused, min(ss->len, BPF_STREAM_MAX_CAPACITY / 2));
 		return ret;
+	}
 
 	list = llist_del_all(&ss->log);
 	head = tail = list;

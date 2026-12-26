@@ -102,6 +102,12 @@ static inline void __rtrs_put_permit(struct rtrs_clt_sess *clt,
 				      struct rtrs_permit *permit)
 {
 	clear_bit_unlock(permit->mem_id, clt->permits_map);
+	/*
+	 * Order the clear before the lockless waitqueue_active() load in
+	 * rtrs_clt_put_permit(). Pairs with the barrier in set_current_state()
+	 * in prepare_to_wait() in rtrs_clt_get_permit().
+	 */
+	smp_mb__after_atomic();
 }
 
 /**
@@ -162,11 +168,9 @@ void rtrs_clt_put_permit(struct rtrs_clt_sess *clt,
 	__rtrs_put_permit(clt, permit);
 
 	/*
-	 * rtrs_clt_get_permit() adds itself to the &clt->permits_wait list
-	 * before calling schedule(). So if rtrs_clt_get_permit() is sleeping
-	 * it must have added itself to &clt->permits_wait before
-	 * __rtrs_put_permit() finished.
-	 * Hence it is safe to guard wake_up() with a waitqueue_active() test.
+	 * The barrier in __rtrs_put_permit() orders the clear before this
+	 * check: either a waiter in rtrs_clt_get_permit() sees the cleared
+	 * bit, or we see the waiter on &clt->permits_wait and wake it up.
 	 */
 	if (waitqueue_active(&clt->permits_wait))
 		wake_up(&clt->permits_wait);
@@ -3191,15 +3195,15 @@ void rtrs_clt_ib_event_handler(struct ib_event_handler *handler,
 
 static int rtrs_clt_ib_dev_init(struct rtrs_ib_dev *dev)
 {
-	INIT_IB_EVENT_HANDLER(&dev->event_handler, dev->ib_dev,
-			      rtrs_clt_ib_event_handler);
-	ib_register_event_handler(&dev->event_handler);
-
 	if (!(dev->ib_dev->attrs.device_cap_flags &
 	      IB_DEVICE_MEM_MGT_EXTENSIONS)) {
 		pr_err("Memory registrations not supported.\n");
 		return -ENOTSUPP;
 	}
+
+	INIT_IB_EVENT_HANDLER(&dev->event_handler, dev->ib_dev,
+			      rtrs_clt_ib_event_handler);
+	ib_register_event_handler(&dev->event_handler);
 
 	return 0;
 }
