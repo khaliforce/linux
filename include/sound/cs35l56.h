@@ -313,8 +313,8 @@ struct snd_ctl_elem_value;
 #define CS35L56_CALIBRATION_POLL_US			(100 * USEC_PER_MSEC)
 #define CS35L56_CALIBRATION_TIMEOUT_US			(5 * USEC_PER_SEC)
 
-#define CS35L56_SDW1_PLAYBACK_PORT			1
-#define CS35L56_SDW1_CAPTURE_PORT			3
+#define CS35L56_IT21_PLAYBACK_PORT			1
+#define CS35L56_OT127_CAPTURE_PORT			3
 #define CS35L56_OT25_CAPTURE_PORT			4
 
 #define CS35L56_NUM_BULK_SUPPLIES			3
@@ -412,7 +412,7 @@ extern const char * const cs35l56_cal_set_status_text[3];
 extern const char * const cs35l56_tx_input_texts[CS35L56_NUM_INPUT_SRC];
 extern const unsigned int cs35l56_tx_input_values[CS35L56_NUM_INPUT_SRC];
 
-int cs35l56_set_asp_patch(struct cs35l56_base *cs35l56_base);
+int cs35l56_set_asp_defaults(struct cs35l56_base *cs35l56_base);
 int cs35l56_set_patch(struct cs35l56_base *cs35l56_base);
 int cs35l56_mbox_send(struct cs35l56_base *cs35l56_base, unsigned int command);
 int cs35l56_firmware_shutdown(struct cs35l56_base *cs35l56_base);

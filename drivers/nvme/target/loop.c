@@ -159,6 +159,7 @@ static blk_status_t nvme_loop_queue_rq(struct blk_mq_hw_ctx *hctx,
 				blk_rq_nr_phys_segments(req),
 				iod->sg_table.sgl, NVME_INLINE_SG_CNT)) {
 			nvme_cleanup_cmd(req);
+			nvmet_req_uninit(&iod->req);
 			return BLK_STS_RESOURCE;
 		}
 
@@ -299,7 +300,10 @@ static void nvme_loop_destroy_io_queues(struct nvme_loop_ctrl *ctrl)
 
 	for (i = 1; i < ctrl->ctrl.queue_count; i++) {
 		clear_bit(NVME_LOOP_Q_LIVE, &ctrl->queues[i].flags);
-		nvmet_sq_destroy(&ctrl->queues[i].nvme_sq);
+		nvmet_sq_kill(&ctrl->queues[i].nvme_sq);
+	}
+	for (i = 1; i < ctrl->ctrl.queue_count; i++) {
+		nvmet_sq_destroy_killed(&ctrl->queues[i].nvme_sq);
 		nvmet_cq_put(&ctrl->queues[i].nvme_cq);
 	}
 	ctrl->ctrl.queue_count = 1;

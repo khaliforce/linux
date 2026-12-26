@@ -41,6 +41,17 @@ enum gso_test_nr {
 	GSO_TEST_RESEGMENT_MULTI,
 	GSO_TEST_RESEGMENT_TAIL,
 	GSO_TEST_RESEGMENT_ONE_MSS,
+	GSO_TEST_FRAG_LIST_NON_UNIFORM_SG,
+	GSO_TEST_FRAG_LIST_NESTED,
+	GSO_TEST_SHORT_LINEAR,
+	GSO_TEST_SHORT_LINEAR_STRADDLE,
+	GSO_TEST_SHORT_FRAG_LIST,
+	GSO_TEST_SHORT_GSO_BY_FRAGS,
+	GSO_TEST_FRAG_LIST_NESTED_NO_SG,
+	GSO_TEST_SHORT_LINEAR_NO_SG,
+	GSO_TEST_SHORT_LINEAR_STRADDLE_NO_SG,
+	GSO_TEST_SHORT_FRAG_LIST_NO_SG,
+	GSO_TEST_SHORT_GSO_BY_FRAGS_NO_SG,
 };
 
 struct gso_test_case {
@@ -58,11 +69,18 @@ struct gso_test_case {
 	unsigned int gso_type;
 	/* skbs from alloc_skb() instead of build_skb(), head_frag clear */
 	bool no_head_frag;
+	/* bytes that skb->len counts but the skb doesn't hold */
+	unsigned int missing_len;
+	/* segment without NETIF_F_SG */
+	bool no_sg;
 
 	/* output as expected */
 	unsigned int nr_segs;
 	const unsigned int *segs;
 	const unsigned int *gso_segs;
+
+	/* skb_segment() is expected to fail with this error */
+	int err;
 };
 
 static struct gso_test_case cases[] = {
@@ -241,6 +259,110 @@ static struct gso_test_case cases[] = {
 		},
 		.gso_segs = (const unsigned int[]) { 0, 0, 0, 0 },
 	},
+	{
+		/* frag_list members that don't end on gso_size boundaries
+		 * can't be segmented with SG
+		 */
+		.id = GSO_TEST_FRAG_LIST_NON_UNIFORM_SG,
+		.name = "frag_list_non_uniform_sg",
+		.linear_len = GSO_TEST_SIZE,
+		.nr_frag_skbs = 4,
+		.frag_skbs = (const unsigned int[]) { GSO_TEST_SIZE, 1, GSO_TEST_SIZE, 2 },
+		.err = -EINVAL,
+	},
+	{
+		/* the second frag_list member hangs off the first one's
+		 * frag_list instead of off the head's
+		 */
+		.id = GSO_TEST_FRAG_LIST_NESTED,
+		.name = "frag_list_nested",
+		.linear_len = GSO_TEST_SIZE,
+		.nr_frag_skbs = 2,
+		.frag_skbs = (const unsigned int[]) { GSO_TEST_SIZE, GSO_TEST_SIZE },
+		.err = -EINVAL,
+	},
+	{
+		/* the data runs out on a segment boundary */
+		.id = GSO_TEST_SHORT_LINEAR,
+		.name = "short_linear",
+		.linear_len = GSO_TEST_SIZE,
+		.missing_len = 50,
+		.err = -EINVAL,
+	},
+	{
+		/* the data runs out in the middle of a segment */
+		.id = GSO_TEST_SHORT_LINEAR_STRADDLE,
+		.name = "short_linear_straddle",
+		.linear_len = GSO_TEST_SIZE + 500,
+		.missing_len = 700,
+		.err = -EINVAL,
+	},
+	{
+		.id = GSO_TEST_SHORT_FRAG_LIST,
+		.name = "short_frag_list",
+		.linear_len = GSO_TEST_SIZE,
+		.nr_frag_skbs = 1,
+		.frag_skbs = (const unsigned int[]) { GSO_TEST_SIZE },
+		.missing_len = 50,
+		.err = -EINVAL,
+	},
+	{
+		.id = GSO_TEST_SHORT_GSO_BY_FRAGS,
+		.name = "short_gso_by_frags",
+		.nr_frag_skbs = 2,
+		.frag_skbs = (const unsigned int[]) { 100, 200 },
+		.missing_len = 50,
+		.err = -EINVAL,
+	},
+	{
+		/* without SG the nested data is copied by skb_copy_bits(),
+		 * which does look inside a member's own frag_list
+		 */
+		.id = GSO_TEST_FRAG_LIST_NESTED_NO_SG,
+		.name = "frag_list_nested_no_sg",
+		.linear_len = GSO_TEST_SIZE,
+		.nr_frag_skbs = 2,
+		.frag_skbs = (const unsigned int[]) { GSO_TEST_SIZE, GSO_TEST_SIZE },
+		.no_sg = true,
+		.nr_segs = 3,
+		.segs = (const unsigned int[]) { GSO_TEST_SIZE, GSO_TEST_SIZE, GSO_TEST_SIZE },
+	},
+	{
+		/* without SG it is skb_copy_bits() that runs out of data */
+		.id = GSO_TEST_SHORT_LINEAR_NO_SG,
+		.name = "short_linear_no_sg",
+		.linear_len = GSO_TEST_SIZE,
+		.missing_len = 50,
+		.no_sg = true,
+		.err = -EFAULT,
+	},
+	{
+		.id = GSO_TEST_SHORT_LINEAR_STRADDLE_NO_SG,
+		.name = "short_linear_straddle_no_sg",
+		.linear_len = GSO_TEST_SIZE + 500,
+		.missing_len = 700,
+		.no_sg = true,
+		.err = -EFAULT,
+	},
+	{
+		.id = GSO_TEST_SHORT_FRAG_LIST_NO_SG,
+		.name = "short_frag_list_no_sg",
+		.linear_len = GSO_TEST_SIZE,
+		.nr_frag_skbs = 1,
+		.frag_skbs = (const unsigned int[]) { GSO_TEST_SIZE },
+		.missing_len = 50,
+		.no_sg = true,
+		.err = -EFAULT,
+	},
+	{
+		.id = GSO_TEST_SHORT_GSO_BY_FRAGS_NO_SG,
+		.name = "short_gso_by_frags_no_sg",
+		.nr_frag_skbs = 2,
+		.frag_skbs = (const unsigned int[]) { 100, 200 },
+		.missing_len = 50,
+		.no_sg = true,
+		.err = -EINVAL,
+	},
 };
 
 static void gso_test_case_to_desc(struct gso_test_case *t, char *desc)
@@ -337,21 +459,49 @@ static void gso_test_func(struct kunit *test)
 		skb->data_len += total_size;
 		skb->truesize += total_true_size;
 
-		if (tcase->id == GSO_TEST_GSO_BY_FRAGS)
+		if (tcase->id == GSO_TEST_GSO_BY_FRAGS ||
+		    tcase->id == GSO_TEST_SHORT_GSO_BY_FRAGS ||
+		    tcase->id == GSO_TEST_SHORT_GSO_BY_FRAGS_NO_SG)
 			skb_shinfo(skb)->gso_size = GSO_BY_FRAGS;
+
+		if (tcase->id == GSO_TEST_FRAG_LIST_NESTED ||
+		    tcase->id == GSO_TEST_FRAG_LIST_NESTED_NO_SG) {
+			struct sk_buff *first = skb_shinfo(skb)->frag_list;
+
+			skb_shinfo(first)->frag_list = first->next;
+			first->next = NULL;
+			first->len += tcase->frag_skbs[1];
+			first->data_len += tcase->frag_skbs[1];
+		}
 	}
+
+	skb->len += tcase->missing_len;
+	skb->data_len += tcase->missing_len;
 
 	features = NETIF_F_SG | NETIF_F_HW_CSUM;
 	if (tcase->id == GSO_TEST_GSO_PARTIAL)
 		features |= NETIF_F_GSO_PARTIAL;
 
-	/* TODO: this should also work with SG,
-	 * rather than hit BUG_ON(i >= nfrags)
+	/* TODO: this should also work with SG, rather than fail the
+	 * i >= nfrags check in skb_segment()
 	 */
-	if (tcase->id == GSO_TEST_FRAG_LIST_NON_UNIFORM)
+	if (tcase->id == GSO_TEST_FRAG_LIST_NON_UNIFORM || tcase->no_sg)
 		features &= ~NETIF_F_SG;
 
 	SKB_GSO_CB(skb)->max_segs = tcase->max_segs;
+
+	if (tcase->err) {
+		/* the suppression block doesn't run if it can't be set up */
+		segs = NULL;
+		kunit_warning_suppress(test) {
+			segs = skb_segment(skb, features);
+		}
+		KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(segs), tcase->err);
+		if (!IS_ERR_OR_NULL(segs))
+			kfree_skb_list(segs);
+		goto free_gso_skb;
+	}
+
 	segs = skb_segment(skb, features);
 	if (IS_ERR(segs)) {
 		KUNIT_FAIL(test, "segs error %pe", segs);
@@ -577,6 +727,11 @@ static void netmem_ref_test_page(struct kunit *test)
 }
 
 #ifdef CONFIG_PAGE_POOL
+static long net_test_pp_ref_count(netmem_ref netmem)
+{
+	return atomic_long_read(netmem_get_pp_ref_count_ref(netmem));
+}
+
 static void netmem_ref_test_pp_page(struct kunit *test)
 {
 	struct page_pool_params pp_params = {
@@ -598,39 +753,39 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, page);
 	netmem = page_to_netmem(page);
 	base_ref = page_ref_count(page);
-	base_pp_ref = atomic_long_read(&page->pp_ref_count);
+	base_pp_ref = net_test_pp_ref_count(netmem);
 
 	/* Layer 1: netmem_inc/dec_ref always use non-pp refcount */
 	netmem_inc_ref(netmem);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref + 1);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 	netmem_dec_ref(netmem);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 
 	/* Layer 2: napi_pp_get/put_page use pp_ref_count */
 	KUNIT_EXPECT_TRUE(test, napi_pp_get_page(netmem));
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	KUNIT_EXPECT_TRUE(test, napi_pp_put_page(netmem));
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* Layer 3: skb_netmem_ref / unref obey recycle flag */
 	skb_netmem_ref(netmem, false);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref + 1);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 	skb_netmem_unref(netmem, false);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 
 	skb_netmem_ref(netmem, true);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	skb_netmem_unref(netmem, true);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* Layer 4: skb_frag_ref / skb_frag_unref match on pp_recycle=1 & 0 */
@@ -642,23 +797,23 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 
 	skb->pp_recycle = 1;
 	skb_frag_ref(skb, 0);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	skb_frag_unref(skb, 0);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* pskb_copy on pp_recycle=1 skb propagates pp_recycle & pp_ref_count */
 	copy = pskb_copy(skb, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, copy);
 	KUNIT_EXPECT_TRUE(test, copy->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	consume_skb(copy);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* skb_zerocopy on pp_recycle=1 skb propagates pp_ref_count */
@@ -669,12 +824,12 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, skb_zerocopy(copy, skb, skb->len, 0), 0);
 	skb->head_frag = 0;
 	KUNIT_EXPECT_TRUE(test, copy->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	consume_skb(copy);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* skb_clone + pskb_expand_head preserves pp_recycle and pp_ref_count */
@@ -682,12 +837,12 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, clone);
 	KUNIT_ASSERT_EQ(test, pskb_expand_head(clone, 32, 0, GFP_KERNEL), 0);
 	KUNIT_EXPECT_TRUE(test, clone->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	consume_skb(clone);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* skb_split inside linear header & inside nonlinear page_pool frags */
@@ -703,7 +858,7 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, split);
 	skb_split(skb, split, 16);
 	KUNIT_EXPECT_TRUE(test, split->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	skb_shinfo(split)->nr_frags = 0;
@@ -719,12 +874,12 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, split);
 	skb_split(skb, split, 32);
 	KUNIT_EXPECT_TRUE(test, split->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	consume_skb(split);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* skb_segment on pp_recycle=1 skb propagates pp_recycle to segments */
@@ -735,12 +890,12 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	split = skb_segment(skb, NETIF_F_SG | NETIF_F_HW_CSUM);
 	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(split));
 	KUNIT_EXPECT_TRUE(test, split->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	kfree_skb_list(split);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* skb_shift balances pp_ref_count across split, partial coalesce,
@@ -755,17 +910,17 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, split);
 	split->pp_recycle = 1;
 	KUNIT_EXPECT_EQ(test, skb_shift(split, skb, 16), 16);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, skb_shift(split, skb, 8), 8);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, skb_shift(split, skb, 24), 24);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	KUNIT_EXPECT_EQ(test, skb_shift(split, skb, 16), 16);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	skb_shinfo(split)->nr_frags = 0;
 	consume_skb(split);
@@ -777,7 +932,7 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	skb->pp_recycle = 0;
 	skb_frag_ref(skb, 0);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref + 1);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 	skb_frag_unref(skb, 0);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
@@ -796,15 +951,15 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	page = page_pool_dev_alloc_pages(pool);
 	KUNIT_ASSERT_NOT_NULL(test, page);
 	base_ref = page_ref_count(page);
-	base_pp_ref = atomic_long_read(&page->pp_ref_count);
+	base_pp_ref = net_test_pp_ref_count(page_to_netmem(page));
 
 	netmem = page_to_netmem(page + 1);
 	KUNIT_EXPECT_TRUE(test, napi_pp_get_page(netmem));
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(page_to_netmem(page)),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	KUNIT_EXPECT_TRUE(test, napi_pp_put_page(netmem));
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(page_to_netmem(page)),
 			base_pp_ref);
 
 	skb = build_skb(page_address(page), PAGE_SIZE);
@@ -818,14 +973,14 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 	skb_put(copy, skb_tailroom(copy));
 	KUNIT_ASSERT_EQ(test, skb_zerocopy(copy, skb, skb->len, 0), 0);
 	KUNIT_EXPECT_TRUE(test, copy->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(page_to_netmem(page)),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	consume_skb(copy);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(page_to_netmem(page)),
 			base_pp_ref + 1);
 	consume_skb(skb);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(page_to_netmem(page)),
 			base_pp_ref);
 
 	page_pool_put_full_page(pool, page, false);
@@ -834,13 +989,14 @@ static void netmem_ref_test_pp_page(struct kunit *test)
 #endif
 
 #if defined(CONFIG_PAGE_POOL) && defined(CONFIG_NET_DEVMEM)
+static struct net_devmem_dmabuf_binding binding;
+
 static void dummy_percpu_ref_release(struct percpu_ref *ref)
 {
 }
 
 static void netmem_ref_test_net_iov(struct kunit *test)
 {
-	struct net_devmem_dmabuf_binding binding = {};
 	struct page_pool_params pp_params = {
 		.order = 0,
 		.pool_size = 4,
@@ -853,6 +1009,7 @@ static void netmem_ref_test_net_iov(struct kunit *test)
 	long base_ref;
 	int err;
 
+	memset(&binding, 0, sizeof(binding));
 	err = percpu_ref_init(&binding.ref, dummy_percpu_ref_release,
 			      PERCPU_REF_INIT_ATOMIC, GFP_KERNEL);
 	KUNIT_ASSERT_EQ(test, err, 0);
@@ -995,7 +1152,6 @@ static void netmem_ref_test_release_data(struct kunit *test)
 		.nid = NUMA_NO_NODE,
 	};
 	struct sk_buff *skb, *clone1, *clone2, *ext;
-	struct net_devmem_dmabuf_binding binding = {};
 	struct net_iov niov = {};
 	struct page_pool *pool;
 	struct page *page;
@@ -1004,6 +1160,7 @@ static void netmem_ref_test_release_data(struct kunit *test)
 	int base_ref;
 	int i;
 
+	memset(&binding, 0, sizeof(binding));
 	pool = page_pool_create(&pp_params);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(pool));
 	page = page_pool_dev_alloc_pages(pool);
@@ -1020,7 +1177,7 @@ static void netmem_ref_test_release_data(struct kunit *test)
 	skb->len += 64;
 	skb->data_len = 64;
 	base_ref = page_ref_count(page);
-	base_pp_ref = atomic_long_read(&page->pp_ref_count);
+	base_pp_ref = net_test_pp_ref_count(netmem);
 
 	page_pool_ref_netmem(netmem);
 	clone1 = skb_clone(skb, GFP_KERNEL);
@@ -1032,14 +1189,14 @@ static void netmem_ref_test_release_data(struct kunit *test)
 	consume_skb(skb);
 	KUNIT_EXPECT_TRUE(test, clone1->pp_recycle);
 	KUNIT_EXPECT_TRUE(test, clone2->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	consume_skb(clone2);
 	KUNIT_EXPECT_TRUE(test, clone1->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	consume_skb(clone1);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref);
 
 	/* All 4 combinations of (unclone skb vs clone) x (free order) */
@@ -1060,24 +1217,24 @@ static void netmem_ref_test_release_data(struct kunit *test)
 						 32, 0, GFP_KERNEL), 0);
 		KUNIT_EXPECT_TRUE(test, skb->pp_recycle);
 		KUNIT_EXPECT_TRUE(test, clone1->pp_recycle);
-		KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+		KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 				base_pp_ref + 2);
 		KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 
 		if (i & 2) {
 			consume_skb(clone1);
 			KUNIT_EXPECT_EQ(test,
-					atomic_long_read(&page->pp_ref_count),
+					net_test_pp_ref_count(netmem),
 					base_pp_ref + 1);
 			consume_skb(skb);
 		} else {
 			consume_skb(skb);
 			KUNIT_EXPECT_EQ(test,
-					atomic_long_read(&page->pp_ref_count),
+					net_test_pp_ref_count(netmem),
 					base_pp_ref + 1);
 			consume_skb(clone1);
 		}
-		KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+		KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 				base_pp_ref);
 		KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	}
@@ -1096,18 +1253,18 @@ static void netmem_ref_test_release_data(struct kunit *test)
 	ext = pskb_extract(skb, 16, skb->len - 16, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ext);
 	KUNIT_EXPECT_TRUE(test, ext->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	consume_skb(ext);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 
 	/* Carve + trim + skb_condense ref/unrefs pp_ref_count cleanly */
 	ext = pskb_extract(skb, 16, 48, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ext);
 	KUNIT_EXPECT_TRUE(test, ext->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	consume_skb(ext);
@@ -1116,11 +1273,11 @@ static void netmem_ref_test_release_data(struct kunit *test)
 	ext = pskb_extract(skb, 48, skb->len - 48, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ext);
 	KUNIT_EXPECT_TRUE(test, ext->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, page_ref_count(page), base_ref);
 	consume_skb(ext);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 
 	/* skb_morph drops old skb data via skb_release_data */
@@ -1133,7 +1290,7 @@ static void netmem_ref_test_release_data(struct kunit *test)
 	clone1->data_len = 64;
 	skb_morph(clone1, skb);
 	KUNIT_EXPECT_TRUE(test, clone1->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(netmem),
 			base_pp_ref + 1);
 	consume_skb(clone1);
 	kfree_skb(skb);
@@ -1185,7 +1342,6 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 		.flags = SKBFL_ZEROCOPY_ENABLE,
 	};
 	struct sk_buff *head, *list, *segs, *seg;
-	struct net_devmem_dmabuf_binding binding = {};
 	struct net_iov niov = {};
 	struct page *pp_page, *reg_page;
 	netmem_ref pp_nm, niov_nm;
@@ -1193,6 +1349,7 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	long base_pp_ref, base_iov_ref;
 	int base_pp_page_ref, base_reg_ref;
 
+	memset(&binding, 0, sizeof(binding));
 	pool = page_pool_create(&pp_params);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(pool));
 	pp_page = page_pool_dev_alloc_pages(pool);
@@ -1212,7 +1369,7 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	netmem_or_pp_magic(niov_nm, PP_SIGNATURE);
 	atomic_long_set(&niov.desc.pp_ref_count, 2);
 
-	base_pp_ref = atomic_long_read(&pp_page->pp_ref_count);
+	base_pp_ref = net_test_pp_ref_count(pp_nm);
 	base_pp_page_ref = page_ref_count(pp_page);
 	base_reg_ref = page_ref_count(reg_page);
 	base_iov_ref = atomic_long_read(&binding.ref.data->count);
@@ -1272,14 +1429,14 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(segs));
 	for (seg = segs; seg; seg = seg->next)
 		KUNIT_EXPECT_TRUE(test, seg->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 4);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	kfree_skb_list(segs);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 2);
 	consume_skb(head);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref);
 
 	/* 3. Mixed GRO frag_list (head pp_recycle=1 + list pp_recycle=0):
@@ -1316,13 +1473,13 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, segs->pp_recycle);
 	KUNIT_EXPECT_FALSE(test, segs->next->pp_recycle);
 	KUNIT_EXPECT_FALSE(test, segs->next->next->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(reg_page), base_reg_ref + 3);
 	kfree_skb_list(segs);
 	consume_skb(head);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(reg_page), base_reg_ref);
@@ -1360,13 +1517,13 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, segs->pp_recycle);
 	KUNIT_EXPECT_TRUE(test, segs->next->pp_recycle);
 	KUNIT_EXPECT_TRUE(test, segs->next->next->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 3);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(reg_page), base_reg_ref + 2);
 	kfree_skb_list(segs);
 	consume_skb(head);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(reg_page), base_reg_ref);
@@ -1374,7 +1531,7 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	/* 5. Linear head_skb (nr_frags=0) + mixed pp_recycle frag_list where
 	 * member A has linear + frag (pp_recycle=1) and tail member B has
 	 * linear len == skb_headlen(A) (pp_recycle=0): keeps SG clone path
-	 * synchronized without hitting BUG_ON(i >= nfrags).
+	 * synchronized without failing the i >= nfrags check.
 	 */
 	head = alloc_skb(64, GFP_KERNEL);
 	list = alloc_skb(64, GFP_KERNEL);
@@ -1406,12 +1563,12 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, segs->pp_recycle);
 	KUNIT_EXPECT_TRUE(test, segs->next->pp_recycle);
 	KUNIT_EXPECT_FALSE(test, segs->next->next->pp_recycle);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	kfree_skb_list(segs);
 	consume_skb(head);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref);
 
 	/* 6. skb_zerocopy -EFAULT rollback when from->head_frag (pp_page) is
@@ -1432,12 +1589,12 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, seg);
 	skb_put(seg, skb_tailroom(seg));
 	KUNIT_EXPECT_EQ(test, skb_zerocopy(seg, head, head->len, 0), -EFAULT);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 1);
 	skb_shinfo(seg)->nr_frags = 0;
 	consume_skb(seg);
 	consume_skb(head);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref);
 	KUNIT_EXPECT_EQ(test, atomic_long_read(&niov.desc.pp_ref_count), 2L);
 
@@ -1456,7 +1613,7 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, seg);
 	skb_put(seg, skb_tailroom(seg));
 	KUNIT_EXPECT_EQ(test, skb_zerocopy(seg, head, head->len, 0), -ENOMEM);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 1);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	skb_shinfo(seg)->nr_frags = 0;
@@ -1464,7 +1621,7 @@ static void netmem_ref_test_skb_segment(struct kunit *test)
 	consume_skb(head);
 	skb_shinfo(head)->flags &= ~SKBFL_ZEROCOPY_ENABLE;
 	consume_skb(head);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref);
 
 	page_pool_put_full_page(pool, pp_page, false);
@@ -1484,7 +1641,6 @@ static void netmem_ref_test_try_coalesce(struct kunit *test)
 		.nid = NUMA_NO_NODE,
 	};
 	struct sk_buff *to, *from, *clone;
-	struct net_devmem_dmabuf_binding binding = {};
 	struct net_iov niov = {};
 	struct page *pp_page, *reg_page;
 	netmem_ref pp_nm, niov_nm;
@@ -1494,6 +1650,7 @@ static void netmem_ref_test_try_coalesce(struct kunit *test)
 	bool fragstolen;
 	int delta;
 
+	memset(&binding, 0, sizeof(binding));
 	pool = page_pool_create(&pp_params);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(pool));
 	pp_page = page_pool_dev_alloc_pages(pool);
@@ -1514,7 +1671,7 @@ static void netmem_ref_test_try_coalesce(struct kunit *test)
 	netmem_or_pp_magic(niov_nm, PP_SIGNATURE);
 	atomic_long_set(&niov.desc.pp_ref_count, 2);
 
-	base_pp_ref = atomic_long_read(&pp_page->pp_ref_count);
+	base_pp_ref = net_test_pp_ref_count(pp_nm);
 	base_pp_page_ref = page_ref_count(pp_page);
 	base_reg_ref = page_ref_count(reg_page);
 	base_iov_ref = atomic_long_read(&binding.ref.data->count);
@@ -1532,11 +1689,11 @@ static void netmem_ref_test_try_coalesce(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, skb_try_coalesce(to, from, &fragstolen,
 						 &delta));
 	KUNIT_EXPECT_EQ(test, skb_shinfo(from)->nr_frags, 0);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 1);
 	consume_skb(from);
 	consume_skb(to);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref);
 
 	/* 2. Cloned pp_recycle=1 from (pp_page + non-PP reg_page fallback):
@@ -1559,14 +1716,14 @@ static void netmem_ref_test_try_coalesce(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, clone);
 	KUNIT_EXPECT_TRUE(test, skb_try_coalesce(to, from, &fragstolen,
 						 &delta));
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref + 2);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(reg_page), base_reg_ref + 2);
 	consume_skb(from);
 	consume_skb(clone);
 	consume_skb(to);
-	KUNIT_EXPECT_EQ(test, atomic_long_read(&pp_page->pp_ref_count),
+	KUNIT_EXPECT_EQ(test, net_test_pp_ref_count(pp_nm),
 			base_pp_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(pp_page), base_pp_page_ref);
 	KUNIT_EXPECT_EQ(test, page_ref_count(reg_page), base_reg_ref);
@@ -1616,7 +1773,6 @@ static void netmem_ref_test_tcp_devmem_recv(struct kunit *test)
 		.pool_size = 4,
 		.nid = NUMA_NO_NODE,
 	};
-	struct net_devmem_dmabuf_binding binding = {};
 	struct msghdr msg = {};
 	struct dmabuf_token token;
 	struct dmabuf_cmsg *cmsg;
@@ -1630,6 +1786,7 @@ static void netmem_ref_test_tcp_devmem_recv(struct kunit *test)
 	long base_iov_ref;
 	int ret;
 
+	memset(&binding, 0, sizeof(binding));
 	KUNIT_ASSERT_EQ(test,
 			sock_create_kern(&init_net, AF_INET, SOCK_STREAM,
 					 IPPROTO_TCP, &sock),
@@ -1721,7 +1878,58 @@ static void netmem_ref_test_tcp_devmem_recv(struct kunit *test)
 #endif
 #endif
 
+/* Can @nr pages of @order be allocated and held at the same time? */
+static bool alloc_skb_with_frags_test_have_pages(unsigned int nr,
+						 unsigned int order)
+{
+	struct page *pages[MAX_SKB_FRAGS];
+	unsigned int i, n;
+
+	for (n = 0; n < nr; n++) {
+		pages[n] = alloc_pages(GFP_KERNEL | __GFP_NOWARN |
+				       __GFP_NORETRY, order);
+		if (!pages[n])
+			break;
+	}
+	for (i = 0; i < n; i++)
+		__free_pages(pages[i], order);
+
+	return n == nr;
+}
+
+static void alloc_skb_with_frags_test_tail(struct kunit *test)
+{
+	/* MAX_SKB_FRAGS - 2 full chunks plus a 7 page tail: rounding the
+	 * tail down to 4 + 2 + 1 pages would need one frag too many.
+	 */
+	unsigned long len = (MAX_SKB_FRAGS - 2) *
+			    (PAGE_SIZE << PAGE_ALLOC_COSTLY_ORDER) +
+			    7 * PAGE_SIZE;
+	unsigned long frags_len = 0;
+	struct sk_buff *skb;
+	int err, i;
+
+	skb = alloc_skb_with_frags(0, len, PAGE_ALLOC_COSTLY_ORDER, &err,
+				   GFP_KERNEL);
+	/* The full chunks can't fall back to smaller pages here, so the
+	 * call needs up to MAX_SKB_FRAGS - 1 order-3 pages at once. Don't
+	 * report a lack of them as a failure.
+	 */
+	if (!skb && !alloc_skb_with_frags_test_have_pages(MAX_SKB_FRAGS - 1,
+							  PAGE_ALLOC_COSTLY_ORDER))
+		kunit_skip(test, "not enough order-%d pages",
+			   PAGE_ALLOC_COSTLY_ORDER);
+	KUNIT_ASSERT_NOT_NULL_MSG(test, skb, "err %d", err);
+
+	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++)
+		frags_len += skb_frag_size(&skb_shinfo(skb)->frags[i]);
+	KUNIT_EXPECT_EQ(test, frags_len, len);
+
+	kfree_skb(skb);
+}
+
 static struct kunit_case net_test_cases[] = {
+	KUNIT_CASE(alloc_skb_with_frags_test_tail),
 	KUNIT_CASE_PARAM(gso_test_func, gso_test_gen_params),
 	KUNIT_CASE_PARAM(ip_tunnel_flags_test_run,
 			 ip_tunnel_flags_test_gen_params),
