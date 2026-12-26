@@ -142,6 +142,7 @@ struct io_wait_queue {
 	ktime_t napi_busy_poll_dt;
 	ktime_t napi_busy_poll_end;
 	bool napi_prefer_busy_poll;
+	bool napi_resumed;
 #endif
 };
 
@@ -217,6 +218,27 @@ bool __io_alloc_req_refill(struct io_ring_ctx *ctx);
 
 void io_activate_pollwq(struct io_ring_ctx *ctx);
 void io_restriction_clone(struct io_restriction *dst, struct io_restriction *src);
+
+/* Check SQE restrictions (opcode and flags). */
+static inline bool io_check_restriction(const struct io_restriction *restrictions,
+					u8 opcode, unsigned int sqe_flags)
+{
+	if (!restrictions->op_registered)
+		return true;
+	if (!test_bit(opcode, restrictions->sqe_op))
+		return false;
+
+	if ((sqe_flags & restrictions->sqe_flags_required) !=
+	    restrictions->sqe_flags_required)
+		return false;
+
+	if (sqe_flags & ~(restrictions->sqe_flags_allowed |
+			  restrictions->sqe_flags_required))
+		return false;
+
+	return true;
+}
+
 void io_poison_req(struct io_kiocb *req);
 
 static inline void io_lockdep_assert_cq_locked(struct io_ring_ctx *ctx)
@@ -339,19 +361,25 @@ static inline ssize_t io_fixup_restart_res(ssize_t ret)
 	}
 }
 
-static inline void *io_uring_alloc_async_data(struct io_alloc_cache *cache,
-					      struct io_kiocb *req)
+static inline bool
+io_uring_alloc_cached_async_data(struct io_alloc_cache *cache,
+				 struct io_kiocb *req)
 {
-	if (cache) {
-		req->async_data = io_cache_alloc(cache, GFP_KERNEL);
-	} else {
-		const struct io_issue_def *def = &io_issue_defs[req->opcode];
+	if (!io_cache_alloc(cache, GFP_KERNEL_ACCOUNT, &req->async_data))
+		return false;
 
-		WARN_ON_ONCE(!def->async_size);
-		req->async_data = kmalloc(def->async_size, GFP_KERNEL);
-	}
+	io_req_set_flags(req, REQ_F_ASYNC_DATA);
+	return true;
+}
+
+static inline void *io_uring_alloc_async_data(struct io_kiocb *req)
+{
+	const struct io_issue_def *def = &io_issue_defs[req->opcode];
+
+	WARN_ON_ONCE(!def->async_size);
+	req->async_data = kmalloc(def->async_size, GFP_KERNEL_ACCOUNT);
 	if (req->async_data)
-		req->flags |= REQ_F_ASYNC_DATA;
+		io_req_set_flags(req, REQ_F_ASYNC_DATA);
 	return req->async_data;
 }
 
@@ -363,7 +391,7 @@ static inline bool req_has_async_data(struct io_kiocb *req)
 static inline void io_req_async_data_clear(struct io_kiocb *req,
 					   io_req_flags_t extra_flags)
 {
-	req->flags &= ~(REQ_F_ASYNC_DATA|extra_flags);
+	io_req_clear_flags(req, REQ_F_ASYNC_DATA | extra_flags);
 	req->async_data = NULL;
 }
 
@@ -566,7 +594,7 @@ static inline bool io_file_can_poll(struct io_kiocb *req)
 	if (req->flags & REQ_F_CAN_POLL)
 		return true;
 	if (req->file && file_can_poll(req->file)) {
-		req->flags |= REQ_F_CAN_POLL;
+		io_req_set_flags(req, REQ_F_CAN_POLL);
 		return true;
 	}
 	return false;
