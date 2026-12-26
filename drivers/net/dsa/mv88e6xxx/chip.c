@@ -397,8 +397,10 @@ static int mv88e6xxx_irq_poll_setup(struct mv88e6xxx_chip *chip)
 				  mv88e6xxx_irq_poll);
 
 	chip->kworker = kthread_run_worker(0, "%s", dev_name(chip->dev));
-	if (IS_ERR(chip->kworker))
+	if (IS_ERR(chip->kworker)) {
+		mv88e6xxx_g1_irq_free_common(chip);
 		return PTR_ERR(chip->kworker);
+	}
 
 	kthread_queue_delayed_work(chip->kworker, &chip->irq_poll_work,
 				   msecs_to_jiffies(100));
@@ -3779,7 +3781,7 @@ static int mv88e6xxx_mdio_read(struct mii_bus *bus, int phy, int reg)
 	mv88e6xxx_reg_unlock(chip);
 
 	/* Some internal PHYs don't have a model number. */
-	if (reg == MII_PHYSID2 && !(val & 0x3f0) &&
+	if (!mdio_bus->external && reg == MII_PHYSID2 && !(val & 0x3f0) &&
 	    chip->info->family < ARRAY_SIZE(family_prod_id_table)) {
 		prod_id = family_prod_id_table[chip->info->family];
 		if (prod_id)
