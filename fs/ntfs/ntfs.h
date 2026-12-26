@@ -134,13 +134,6 @@ static inline u64 ntfs_mft_no_to_poff(const struct ntfs_volume *vol,
 	return ((u64)mft_no << vol->mft_record_size_bits) & ~PAGE_MASK;
 }
 
-/* Convert folio index to cluster number. */
-static inline u64 ntfs_pidx_to_cluster(const struct ntfs_volume *vol,
-		pgoff_t idx)
-{
-	return ((u64)idx << PAGE_SHIFT) >> vol->cluster_size_bits;
-}
-
 /* Convert cluster number to folio index. */
 static inline pgoff_t ntfs_cluster_to_pidx(const struct ntfs_volume *vol,
 		u64 clu)
@@ -293,6 +286,10 @@ static inline int ntfs_ffs(int x)
 		r += 1;
 	return r;
 }
+
+/* From fs/ntfs/aops.c */
+struct folio *ntfs_read_metadata_folio(struct address_space *mapping,
+				       pgoff_t index);
 
 /* From fs/ntfs/bdev-io.c */
 int ntfs_bdev_read(struct block_device *bdev, char *data, loff_t start, size_t size);
