@@ -88,6 +88,7 @@ static void team_lower_state_changed(struct team_port *port)
 
 	info.link_up = port->linkup;
 	info.tx_enabled = team_port_tx_enabled(port);
+	info.rx_enabled = info.tx_enabled;
 	netdev_lower_state_changed(port->dev, &info);
 }
 
@@ -1017,15 +1018,27 @@ static void __reconstruct_port_hlist(struct team *team, int rm_index)
 {
 	struct hlist_head *tx_port_index_hash;
 	struct team_port *port;
-	int i;
+	bool moved = false;
 
-	for (i = rm_index + 1; i < team->tx_en_port_count; i++) {
-		port = team_get_port_by_tx_index(team, i);
-		hlist_del_rcu(&port->tx_hlist);
-		WRITE_ONCE(port->tx_index, port->tx_index - 1);
-		tx_port_index_hash = team_tx_port_index_hash(team,
-							     port->tx_index);
-		hlist_add_head_rcu(&port->tx_hlist, tx_port_index_hash);
+	list_for_each_entry(port, &team->port_list, list) {
+		if (port->tx_index > rm_index) {
+			hlist_del_rcu(&port->tx_hlist);
+			moved = true;
+		}
+	}
+
+	if (!moved)
+		return;
+
+	synchronize_rcu();
+
+	list_for_each_entry(port, &team->port_list, list) {
+		if (port->tx_index > rm_index) {
+			WRITE_ONCE(port->tx_index, port->tx_index - 1);
+			tx_port_index_hash = team_tx_port_index_hash(team,
+								     port->tx_index);
+			hlist_add_head_rcu(&port->tx_hlist, tx_port_index_hash);
+		}
 	}
 }
 
@@ -2834,6 +2847,10 @@ int team_nl_options_set_doit(struct sk_buff *skb, struct genl_info *info)
 			ctx.info = opt_inst_info;
 			switch (opt_type) {
 			case TEAM_OPTION_TYPE_U32:
+				if (nla_len(attr_data) != sizeof(u32)) {
+					err = -EINVAL;
+					goto team_put;
+				}
 				ctx.data.u32_val = nla_get_u32(attr_data);
 				break;
 			case TEAM_OPTION_TYPE_STRING:
@@ -2853,6 +2870,10 @@ int team_nl_options_set_doit(struct sk_buff *skb, struct genl_info *info)
 				ctx.data.bool_val = attr_data ? true : false;
 				break;
 			case TEAM_OPTION_TYPE_S32:
+				if (nla_len(attr_data) != sizeof(s32)) {
+					err = -EINVAL;
+					goto team_put;
+				}
 				ctx.data.s32_val = nla_get_s32(attr_data);
 				break;
 			default:

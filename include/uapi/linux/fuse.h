@@ -257,6 +257,10 @@
  *  - add backing_id_64 to fuse_open_out
  *  - add FUSE_NOTIFY_BACKING_MAP, fuse_notify_backing_map_out, fuse_extent
  *  - add FUSE_BACKING_MAP_CREATE, FUSE_BACKING_MAP_CYCLIC
+ *  - extend the meaning of FUSE_HAS_INODE_DAX and FUSE_ATTR_DAX
+ *
+ *  7.48
+ *  - add FUSE_OPEN_ATOMIC, fuse_open_atomic_in and fuse_open_atomic_out
  */
 
 #ifndef _LINUX_FUSE_H
@@ -292,7 +296,7 @@
 #define FUSE_KERNEL_VERSION 7
 
 /** Minor version number of this interface */
-#define FUSE_KERNEL_MINOR_VERSION 47
+#define FUSE_KERNEL_MINOR_VERSION 48
 
 /** The node ID of the root inode */
 #define FUSE_ROOT_ID 1
@@ -460,7 +464,11 @@ struct fuse_file_lock {
  * FUSE_INIT_RESERVED: reserved, do not use
  * FUSE_SECURITY_CTX:	add security context to create, mkdir, symlink, and
  *			mknod
- * FUSE_HAS_INODE_DAX:  use per inode DAX
+ * FUSE_HAS_INODE_DAX:  use per inode DAX.  The meaning depends on the
+ *			transport: on virtio-fs it indicates per-inode DAX
+ *			support, while on /dev/fuse (where FUSE_PASSTHROUGH_V2
+ *			is also offered) it indicates support for passthrough
+ *			extent maps on a DAX device.
  * FUSE_CREATE_SUPP_GROUP: add supplementary group info to create, mkdir,
  *			symlink and mknod (single group that matches parent)
  * FUSE_HAS_EXPIRE_ONLY: kernel supports expiry-only entry invalidation
@@ -612,7 +620,8 @@ struct fuse_file_lock {
  * fuse_attr flags
  *
  * FUSE_ATTR_SUBMOUNT: Object is a submount root
- * FUSE_ATTR_DAX: Enable DAX for this file in per inode DAX mode
+ * FUSE_ATTR_DAX: Enable DAX for this file in per inode DAX mode and in
+ *		  extent mapping passthrough mode
  */
 #define FUSE_ATTR_SUBMOUNT      (1 << 0)
 #define FUSE_ATTR_DAX		(1 << 1)
@@ -698,6 +707,12 @@ enum fuse_opcode {
 	FUSE_TMPFILE		= 51,
 	FUSE_STATX		= 52,
 	FUSE_COPY_FILE_RANGE_64	= 53,
+
+	/*
+	 * FUSE_OPEN_ATOMIC is FUSE_LOOKUP plus FUSE_OPEN or FUSE_CREATE in one
+	 * request.  See struct fuse_open_atomic_in.
+	 */
+	FUSE_OPEN_ATOMIC	= 54,
 
 	/* CUSE specific operations */
 	CUSE_INIT		= 4096,
@@ -846,6 +861,70 @@ struct fuse_open_out {
 	uint32_t	open_flags;
 	int32_t		backing_id;
 	uint64_t	backing_id_64;
+};
+
+/*
+ * FUSE_OPEN_ATOMIC request: fuse_open_atomic_in, then the name.  With
+ * O_CREAT, the extensions of FUSE_CREATE (security context, supplementary
+ * group) follow the name.
+ *
+ * @flags: open(2) flags, without O_TRUNC and O_NOCTTY
+ * @mode, @umask: as in fuse_create_in
+ * @open_flags: 0
+ * @atomic_flags: request variants.  The server must ignore the bits that
+ *	it does not implement, and must set the bits that it honored in the
+ *	atomic_flags of the reply.  A later atomic_flags bit can define a
+ *	longer reply.
+ * @sx_mask: STATX_... attributes that the kernel asks for
+ *
+ * The server must reply with fuse_open_atomic_out as follows:
+ * - O_CREAT | O_EXCL on an existing name: -EEXIST.
+ * - An existing regular file: open it and set FUSE_OPEN_ATOMIC_OPENED, or
+ *   return the entry only.
+ * - An existing file of another type: the entry only.
+ * - A missing name with O_CREAT: create and open a regular file, and set
+ *   FUSE_OPEN_ATOMIC_OPENED and FUSE_OPEN_ATOMIC_CREATED.
+ * - A missing name without O_CREAT: a zero nodeid, or -ENOENT.
+ *
+ * For a nonzero nodeid, @stat must contain at least STATX_BASIC_STATS, and
+ * the reply takes a lookup reference, as for FUSE_LOOKUP.  A file that the
+ * server opens gets FUSE_RELEASE, as for FUSE_CREATE.
+ */
+struct fuse_open_atomic_in {
+	uint32_t	flags;
+	uint32_t	mode;
+	uint32_t	umask;
+	uint32_t	open_flags;	/* FUSE_OPEN_... */
+	uint32_t	atomic_flags;
+	uint32_t	sx_mask;
+	uint64_t	reserved[2];
+};
+
+/*
+ * fuse_open_atomic_out flags
+ * FUSE_OPEN_ATOMIC_OPENED: the server opened the file, and @open is valid
+ * FUSE_OPEN_ATOMIC_CREATED: the server created the file, for O_CREAT
+ * The other bits, padding and reserved in fuse_open_atomic_out must be zero.
+ * @open is fuse_open_out as of protocol 7.48; later fields of fuse_open_out
+ * reach this reply only with an atomic_flags bit.
+ */
+#define FUSE_OPEN_ATOMIC_OPENED		(1 << 0)
+#define FUSE_OPEN_ATOMIC_CREATED	(1 << 1)
+
+struct fuse_open_atomic_out {
+	uint64_t	nodeid;
+	uint64_t	generation;
+	uint64_t	entry_valid;
+	uint64_t	attr_valid;
+	uint32_t	entry_valid_nsec;
+	uint32_t	attr_valid_nsec;
+	uint32_t	flags;		/* FUSE_OPEN_ATOMIC_OPENED, ... */
+	uint32_t	attr_flags;	/* FUSE_ATTR_... */
+	uint32_t	atomic_flags;	/* honored request atomic_flags */
+	uint32_t	padding;
+	uint64_t	reserved;
+	struct fuse_statx stat;
+	struct fuse_open_out open;
 };
 
 struct fuse_release_in {
@@ -1226,7 +1305,7 @@ struct fuse_notify_backing_remove_out {
 #define FUSE_BACKING_MAP_CYCLIC	(1 << 1)
 
 struct fuse_notify_backing_map_out {
-	uint64_t	backing_id;
+	uint64_t	backing_id;	/* Zero value is reserved */
 	uint32_t	num_extents;
 	uint32_t	flags;
 	uint64_t	reserved[2];

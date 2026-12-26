@@ -597,11 +597,11 @@ netdev_tx_t mana_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	return __mana_start_xmit(skb, ndev, false);
 }
 
-#if (MAX_SKB_FRAGS + 2 > MANA_MAX_TX_WQE_SGL_ENTRIES)
 static netdev_features_t mana_features_check(struct sk_buff *skb,
 					     struct net_device *ndev,
 					     netdev_features_t features)
 {
+#if (MAX_SKB_FRAGS + 2 > MANA_MAX_TX_WQE_SGL_ENTRIES)
 	if (skb_shinfo(skb)->nr_frags + 2 > MAX_TX_WQE_SGL_ENTRIES) {
 		/* Exceeds HW SGE limit.
 		 * GSO case:
@@ -612,9 +612,28 @@ static netdev_features_t mana_features_check(struct sk_buff *skb,
 		 */
 		features &= ~NETIF_F_GSO_MASK;
 	}
-	return features;
-}
 #endif
+
+	/* The HW stops the SQ if the MSS is larger than its maximum payload
+	 * size. The MTU never exceeds that.
+	 */
+	if (skb_is_gso(skb) &&
+	    skb_shinfo(skb)->gso_size > READ_ONCE(ndev->mtu))
+		features &= ~NETIF_F_GSO_MASK;
+
+	/* __mana_start_xmit() can only offload checksums and segmentation
+	 * for IPv4 and IPv6 skbs. That rules out an skb with a tag that the
+	 * device can't insert, which validate_xmit_vlan() pushes into the
+	 * packet after this.
+	 */
+	if ((skb_vlan_tag_present(skb) &&
+	     !vlan_hw_offload_capable(features, skb->vlan_proto)) ||
+	    (skb->protocol != htons(ETH_P_IP) &&
+	     skb->protocol != htons(ETH_P_IPV6)))
+		features &= ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
+
+	return vlan_features_check(skb, features);
+}
 
 static void mana_get_stats64(struct net_device *ndev,
 			     struct rtnl_link_stats64 *st)
@@ -684,19 +703,31 @@ static int mana_get_tx_queue(struct net_device *ndev, struct sk_buff *skb,
 static u16 mana_select_queue(struct net_device *ndev, struct sk_buff *skb,
 			     struct net_device *sb_dev)
 {
+	int num_txq = READ_ONCE(ndev->real_num_tx_queues);
 	int txq;
 
-	if (ndev->real_num_tx_queues == 1)
+	/* Also catches a torn down port reporting no queues at all,
+	 * which would make the modulo below divide by zero.
+	 */
+	if (num_txq < 2)
 		return 0;
 
 	txq = sk_tx_queue_get(skb->sk);
 
-	if (txq < 0 || skb->ooo_okay || txq >= ndev->real_num_tx_queues) {
+	if (txq < 0 || skb->ooo_okay || txq >= num_txq) {
 		if (skb_rx_queue_recorded(skb))
 			txq = skb_get_rx_queue(skb);
 		else
 			txq = mana_get_tx_queue(ndev, skb, txq);
 	}
+
+	/* The queue was recorded by another device, which may
+	 * have many more queues than this port, so wrap it
+	 * into range like skb_tx_hash() does. Also take ethtool
+	 * txq changes into account.
+	 */
+	if (unlikely(txq >= num_txq))
+		txq %= num_txq;
 
 	return txq;
 }
@@ -959,11 +990,45 @@ out:
 	return err;
 }
 
+static bool mana_tx_multi_queue_stalled(struct net_device *netdev)
+{
+	struct mana_port_context *apc = netdev_priv(netdev);
+	bool queue_stalled = false;
+	struct netdev_queue *nq;
+	unsigned int i;
+
+	for (i = 0; i < apc->num_queues; i++) {
+		nq = netdev_get_tx_queue(netdev, i);
+
+		if (!netif_xmit_stopped(nq))
+			continue;
+
+		/* Paired with WRITE_ONCE() + smp_mb...() in
+		 * netdev_tx_sent_queue() and netif_tx_stop_queue().
+		 */
+		smp_mb();
+
+		if (!time_after(jiffies, READ_ONCE(nq->trans_start) +
+				netdev->watchdog_timeo))
+			continue;
+
+		if (queue_stalled)
+			return true;
+
+		queue_stalled = true;
+	}
+
+	return false;
+}
+
 static void mana_tx_timeout(struct net_device *netdev, unsigned int txqueue)
 {
 	struct mana_port_context *apc = netdev_priv(netdev);
 	struct mana_context *ac = apc->ac;
 	struct gdma_context *gc = ac->gdma_dev->gdma_context;
+	u16 last_dim_event_ctr, dim_event_ctr;
+	struct mana_tx_qp *tx_qp;
+	unsigned long last;
 
 	/* Debug knob for bringup/qualification: when set, log the timeout and
 	 * skip the reset so the failing state is preserved for telemetry.
@@ -980,9 +1045,48 @@ static void mana_tx_timeout(struct net_device *netdev, unsigned int txqueue)
 	if (test_bit(GC_IN_SERVICE, &gc->flags))
 		return;
 
-	/* Note: If there are pending queue reset work for this port(apc),
-	 * subsequent request queued up from here are ignored. This is because
-	 * we are using the same work instance per port(apc).
+	if (!apc->port_is_up || txqueue >= apc->num_queues)
+		return;
+
+	tx_qp = apc->tx_qp[txqueue];
+	last = READ_ONCE(tx_qp->txq.last_tx_timeout);
+	last_dim_event_ctr = READ_ONCE(tx_qp->txq.last_timeout_dim_cnt);
+	dim_event_ctr = READ_ONCE(tx_qp->tx_cq.dim_event_ctr);
+	WRITE_ONCE(tx_qp->txq.last_tx_timeout, jiffies);
+	WRITE_ONCE(tx_qp->txq.last_timeout_dim_cnt, dim_event_ctr);
+
+	/* If more than one queue is stalled or if particular queue has been
+	 * stalled again within 2 * timeout, progress to port level
+	 * reset recovery.
+	 */
+	if (mana_tx_multi_queue_stalled(netdev) ||
+	    (last && time_before_eq(jiffies, last +
+	     2 * netdev->watchdog_timeo)))
+		goto reset;
+
+	/* dim_event_ctr is only incremented from the EQ interrupt path
+	 *  and not by the napi_schedule() below. If it has not moved since
+	 *  the previous timeout on this queue, no interrupt arrived for this
+	 *  CQ even after the previous CQ poll re-armed it, e.g. because the
+	 *  parent EQ lost its MSI-X. Polling the CQ again will not help.
+	 */
+	if (last && last_dim_event_ctr == dim_event_ctr)
+		goto reset;
+
+	/* Try to recover by polling the TX CQ for completions before
+	 * escalating to a port level reset.
+	 */
+	apc->eth_stats.tx_timeout_cqe_poll++;
+	netdev_info(netdev,
+		    "TX timeout on queue %u: polling TX CQ\n", txqueue);
+	napi_schedule(&tx_qp->tx_cq.napi);
+	return;
+
+reset:
+	/* Note: If there are pending queue reset work for this
+	 * port(apc), subsequent request queued up from here are
+	 * ignored. This is because we are using the same work
+	 * instance per port(apc).
 	 */
 	queue_work(ac->per_port_queue_reset_wq, &apc->queue_reset_work);
 }
@@ -1063,9 +1167,7 @@ static const struct net_device_ops mana_devops = {
 	.ndo_open		= mana_open,
 	.ndo_stop		= mana_close,
 	.ndo_select_queue	= mana_select_queue,
-#if (MAX_SKB_FRAGS + 2 > MANA_MAX_TX_WQE_SGL_ENTRIES)
 	.ndo_features_check	= mana_features_check,
-#endif
 	.ndo_start_xmit		= mana_start_xmit,
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_get_stats64	= mana_get_stats64,
@@ -2515,9 +2617,6 @@ static void mana_rx_dim_work(struct work_struct *work)
 	cur_moder = net_dim_get_rx_moderation(dim->mode, dim->profile_ix);
 	cq = container_of(dim, struct mana_cq, dim);
 
-	cur_moder.usec = min_t(u16, cur_moder.usec, MANA_INTR_MODR_USEC_MAX);
-	cur_moder.pkts = min_t(u16, cur_moder.pkts, MANA_INTR_MODR_COMP_MAX);
-
 	mana_gd_ring_dim(cq->gdma_cq, cur_moder.usec, true,
 			 cur_moder.pkts, true);
 
@@ -2532,9 +2631,6 @@ static void mana_tx_dim_work(struct work_struct *work)
 
 	cur_moder = net_dim_get_tx_moderation(dim->mode, dim->profile_ix);
 	cq = container_of(dim, struct mana_cq, dim);
-
-	cur_moder.usec = min_t(u16, cur_moder.usec, MANA_INTR_MODR_USEC_MAX);
-	cur_moder.pkts = min_t(u16, cur_moder.pkts, MANA_INTR_MODR_COMP_MAX);
 
 	mana_gd_ring_dim(cq->gdma_cq, cur_moder.usec, true,
 			 cur_moder.pkts, true);
@@ -2871,10 +2967,15 @@ static int mana_create_txq(struct mana_port_context *apc,
 		cq_spec.modr_ctx_id = 0;
 		cq_spec.attached_eq = cq->gdma_cq->cq.parent->id;
 
-		/* DIM setting can be changed at runtime */
-		cq_spec.req_cq_moderation = true;
-		cq_spec.cq_moderation_usec = apc->intr_modr_tx_usec;
-		cq_spec.cq_moderation_comp = apc->intr_modr_tx_comp;
+		/* Request CQ moderation only if HW supports it.
+		 * DIM setting can be changed at runtime.
+		 */
+		if (gc->pf_cap_flags1 &
+		    GDMA_PF_CAP_FLAG_1_DYN_INTERRUPT_MODERATION) {
+			cq_spec.req_cq_moderation = true;
+			cq_spec.cq_moderation_usec = apc->intr_modr_tx_usec;
+			cq_spec.cq_moderation_comp = apc->intr_modr_tx_comp;
+		}
 
 		err = mana_create_wq_obj(apc, apc->port_handle, GDMA_SQ,
 					 &wq_spec, &cq_spec,
@@ -3206,10 +3307,14 @@ static struct mana_rxq *mana_create_rxq(struct mana_port_context *apc,
 	cq_spec.modr_ctx_id = 0;
 	cq_spec.attached_eq = cq->gdma_cq->cq.parent->id;
 
-	/* DIM setting can be changed at runtime */
-	cq_spec.req_cq_moderation = true;
-	cq_spec.cq_moderation_usec = apc->intr_modr_rx_usec;
-	cq_spec.cq_moderation_comp = apc->intr_modr_rx_comp;
+	/* Request CQ moderation only if HW supports it.
+	 * DIM setting can be changed at runtime.
+	 */
+	if (gc->pf_cap_flags1 & GDMA_PF_CAP_FLAG_1_DYN_INTERRUPT_MODERATION) {
+		cq_spec.req_cq_moderation = true;
+		cq_spec.cq_moderation_usec = apc->intr_modr_rx_usec;
+		cq_spec.cq_moderation_comp = apc->intr_modr_rx_comp;
+	}
 
 	err = mana_create_wq_obj(apc, apc->port_handle, GDMA_RQ,
 				 &wq_spec, &cq_spec, &rxq->rxobj);
@@ -3894,6 +3999,40 @@ int mana_detach(struct net_device *ndev, bool from_close)
 	return 0;
 }
 
+/* Match the interrupt moderation settings to the PF capability, which is
+ * queried again when the device resumes from a reset or suspend. Must be
+ * called before the queues are created.
+ */
+static void mana_init_intr_modr(struct mana_port_context *apc)
+{
+	struct gdma_context *gc = apc->ac->gdma_dev->gdma_context;
+
+	if (!(gc->pf_cap_flags1 &
+	      GDMA_PF_CAP_FLAG_1_DYN_INTERRUPT_MODERATION)) {
+		apc->intr_modr_rx_usec = 0;
+		apc->intr_modr_rx_comp = 0;
+		apc->intr_modr_tx_usec = 0;
+		apc->intr_modr_tx_comp = 0;
+		apc->rx_dim_enabled = false;
+		apc->tx_dim_enabled = false;
+		return;
+	}
+
+	/* Keep the current settings, unless they were never initialized
+	 * because the port was probed without the capability.
+	 */
+	if (apc->intr_modr_rx_usec && apc->intr_modr_rx_comp &&
+	    apc->intr_modr_tx_usec && apc->intr_modr_tx_comp)
+		return;
+
+	apc->intr_modr_rx_usec = MANA_INTR_MODR_USEC_DEF;
+	apc->intr_modr_rx_comp = MANA_INTR_MODR_COMP_DEF;
+	apc->intr_modr_tx_usec = MANA_INTR_MODR_USEC_DEF;
+	apc->intr_modr_tx_comp = MANA_INTR_MODR_COMP_DEF;
+	apc->rx_dim_enabled = MANA_ADAPTIVE_RX_DEF;
+	apc->tx_dim_enabled = MANA_ADAPTIVE_TX_DEF;
+}
+
 static int mana_probe_port(struct mana_context *ac, int port_idx,
 			   struct net_device **ndev_storage)
 {
@@ -3924,15 +4063,7 @@ static int mana_probe_port(struct mana_context *ac, int port_idx,
 	apc->cqe_coalescing_enable = 0;
 	apc->cqe8_coalescing_enable = 0;
 
-	/* Initialize interrupt moderation settings if supported by HW */
-	if (gc->pf_cap_flags1 & GDMA_PF_CAP_FLAG_1_DYN_INTERRUPT_MODERATION) {
-		apc->intr_modr_rx_usec = MANA_INTR_MODR_USEC_DEF;
-		apc->intr_modr_rx_comp = MANA_INTR_MODR_COMP_DEF;
-		apc->intr_modr_tx_usec = MANA_INTR_MODR_USEC_DEF;
-		apc->intr_modr_tx_comp = MANA_INTR_MODR_COMP_DEF;
-		apc->rx_dim_enabled = MANA_ADAPTIVE_RX_DEF;
-		apc->tx_dim_enabled = MANA_ADAPTIVE_TX_DEF;
-	}
+	mana_init_intr_modr(apc);
 
 	mutex_init(&apc->vport_mutex);
 	apc->vport_use_count = 0;
@@ -4256,6 +4387,7 @@ int mana_probe(struct gdma_dev *gd, bool resuming)
 			enable_work(&apc->queue_reset_work);
 			netdev_lock(ac->ports[i]);
 			apc->link_cfg_error = 1;
+			mana_init_intr_modr(apc);
 			netdev_unlock(ac->ports[i]);
 			err = mana_attach(ac->ports[i]);
 			rtnl_unlock();
